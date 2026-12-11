@@ -748,9 +748,8 @@ function renderSide(){
     box.insertAdjacentHTML('beforeend', '<div class="empty-note" style="padding:0">Your video feedback for this project will collect here, round by round.</div>');
 }
 async function feedbackFile(a, base, exts){
-  const d = await asgDir(a).catch(() => null); if (!d) return null;
-  try{ const fb = await d.getDirectoryHandle('_feedback');
-    for (const e of exts){ try{ return await (await fb.getFileHandle(base + e)).getFile(); }catch(err){} } }catch(e){}
+  for (const fb of await fbDirs(a))
+    for (const e of exts){ try{ return await (await fb.getFileHandle(base + e)).getFile(); }catch(err){} }
   return null;
 }
 const posterURLs = {};
@@ -788,7 +787,7 @@ async function pickFolder(){
       const w = warn('Chrome refused edit access to that folder. ');
       const b = document.createElement('button'); b.textContent = 'Open it read-only'; w.appendChild(b);
       b.onclick = async () => { try{ const h = await window.showDirectoryPicker({id:'submissions', mode:'read'}); canWrite = false; await useRoot(h, true);
-        warn('Read-only: recordings will download to your Downloads folder — drag them into the assignment’s _feedback folder.'); }catch(err){} };
+        warn('Read-only: recordings will download to your Downloads folder — drag them into the _feedback folder inside Student Submissions.'); }catch(err){} };
       return;
     }
     warn('Couldn’t open that folder (' + e.name + ').');
@@ -825,11 +824,31 @@ async function asgDir(a){
   }
   return null;
 }
+// Feedback lives OUTSIDE the assignment folders, so an assignment folder can be shared with the class:
+//   <Submissions>/_feedback/<assignment folder name>/   (new home; recordings are written here)
+//   <assignment folder>/_feedback/                     (legacy; still read so older reviews show up)
+const FEEDBACK_DIR = '_feedback';
+async function fbDir(a){   // where new recordings go (created if missing)
+  const d = await asgDir(a); if (!d) throw new Error('assignment folder not found');
+  const top = await root.getDirectoryHandle(FEEDBACK_DIR, {create:true});
+  for await (const [n, h] of top.entries())
+    if (h.kind === 'directory' && n.toLowerCase().includes(a.label.toLowerCase())) return h;
+  return await top.getDirectoryHandle(d.name, {create:true});
+}
+async function fbDirs(a){  // every place this assignment's feedback may be, new home first
+  const out = []; if (!root) return out;
+  try{ const top = await root.getDirectoryHandle(FEEDBACK_DIR);
+    for await (const [n, h] of top.entries())
+      if (h.kind === 'directory' && n.toLowerCase().includes(a.label.toLowerCase())){ out.push(h); break; } }catch(e){}
+  const d = await asgDir(a).catch(() => null);
+  if (d){ try{ out.push(await d.getDirectoryHandle(FEEDBACK_DIR)); }catch(e){} }
+  return out;
+}
 async function loadLocalFeedback(){
   if (!root || !data) return;
   for (const a of proj().stages.map(byKey).filter(x => x && x.type === 'video')){
-    const d = await asgDir(a).catch(() => null); const s = new Set();
-    if (d){ try{ const fb = await d.getDirectoryHandle('_feedback'); for await (const [n] of fb.entries()) s.add(n); }catch(e){} }
+    const s = new Set();
+    for (const fb of await fbDirs(a)){ try{ for await (const [n] of fb.entries()) s.add(n); }catch(e){} }
     localFeedback[a.label] = s;
   }
 }
@@ -1140,7 +1159,7 @@ async function startReview(){
     let fb = null;
     try{
       if (!canWrite) throw new Error('read-only');
-      fb = await current.dir.getDirectoryHandle('_feedback', {create:true});
+      fb = await fbDir(current.asg); current.fb = fb;
       recFileHandle = await fb.getFileHandle(recFileName, {create:true});
       recWritable = await recFileHandle.createWritable();
     }catch(e){ canWrite = false; fb = null; warn('Can’t write into the Drive folder — this review will download to your Downloads folder instead.'); }
@@ -1210,7 +1229,7 @@ async function stopReview(save = true){
   try{
     if (!save){
       await s.abort();
-      const fb = await it.dir.getDirectoryHandle('_feedback').catch(() => null);
+      const fb = it.fb || null;
       if (recWritable){ try{ await recWritable.abort(); }catch(e){} try{ await fb.removeEntry(recFileName); }catch(e){} }
       if (aacWritable){ try{ await aacChain; await aacWritable.abort(); }catch(e){} try{ await fb.removeEntry(aacName); }catch(e){} }
       toast('Review discarded.');
@@ -1225,7 +1244,7 @@ async function stopReview(save = true){
         recordingDurationSec: durationSec, submissionDurationSec: +(vid.duration || 0).toFixed(2), markers, events, status:'recorded'};
       const json = JSON.stringify(meta, null, 2), jsonName = recFileName.replace(/\.(mp4|webm)$/, '.json');
       if (recWritable){
-        const fb = await it.dir.getDirectoryHandle('_feedback', {create:true});
+        const fb = it.fb || await fbDir(it.asg);
         try{ const pb = posterPromise && await posterPromise;
           if (pb){ const pw = await (await fb.getFileHandle(jsonName.replace(/\.json$/, '.jpg'), {create:true})).createWritable(); await pw.write(pb); await pw.close(); }
         }catch(e){ console.warn('poster', e); }
@@ -1241,7 +1260,7 @@ async function stopReview(save = true){
         download(recTarget ? new Blob([recTarget.buffer], {type:'video/mp4'}) : new Blob(recChunks, {type:'video/webm'}), recFileName);
         if (aacParts && aacParts.length) download(new Blob(aacParts, {type:'audio/aac'}), aacName);
         download(new Blob([json], {type:'application/json'}), jsonName);
-        toast('Downloaded ' + recFileName + ' — drag the files into the assignment’s _feedback folder.', 'err', 9000);
+        toast('Downloaded ' + recFileName + ' — drag the files into the _feedback folder inside Student Submissions.', 'err', 9000);
       }
     }
   }catch(e){ console.error(e); toast('Saving failed: ' + e.message, 'err', 12000); }
